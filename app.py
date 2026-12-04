@@ -7,7 +7,7 @@ from streamlit_autorefresh import st_autorefresh
 
 from delta_api import DeltaIndiaAPI, DeltaAPIError, normalize_option_ticker, expiry_from_option_symbol
 from delta_ws import DeltaPublicFeed
-from indicators import clean_bars, delta_flip, nr7, tsq_ha, multi_timeframe, supertrend, backtest_ema_breakout
+from indicators import clean_bars, delta_flip, nr7, nr7_multi_timeframe, tsq_ha, multi_timeframe, supertrend, backtest_ema_breakout
 from storage import CandleStore
 
 IST=ZoneInfo("Asia/Kolkata")
@@ -323,16 +323,62 @@ with tabs[5]:
     else: st.info(tsq["reason"])
 
 with tabs[6]:
-    st.subheader("NR7 — ETHUSD perpetual breakout")
-    n=nr7(eth_bars,float(nr7_buffer))
-    if n["ready"]:
-        st.metric("NR7 status","ACTIVE" if n["is_nr7"] else "NO SETUP",n["signal"])
-        st.write(f"Setup high ${n['setup_high']:,.2f} | Setup low ${n['setup_low']:,.2f} | Close ${n['close']:,.2f}")
-        if n["entry"] is not None:
-            st.success("Manual BUY setup confirmed")
-            st.write(f"Entry ${n['entry']:,.2f} | SL ${n['sl']:,.2f} | T1 ${n['t1']:,.2f} | T2 ${n['t2']:,.2f} | T3 ${n['t3']:,.2f}")
-        st.caption(n["reason"])
-    else: st.info(f"Need {n['required']} completed candles; received {n['bars']}.")
+    st.subheader("NR7 PRO — Multi-timeframe ETHUSD breakout")
+    st.caption(
+        "Independent NR7 calculations on completed 1m, 3m, 5m and 15m candles. "
+        "Higher timeframes are resampled from the 1-minute historical feed."
+    )
+    nr7_results = nr7_multi_timeframe(
+        eth_bars, float(nr7_buffer), timeframes=(1, 3, 5, 15)
+    )
+    summary_rows = []
+    for item in nr7_results:
+        tf, result = item["timeframe"], item["result"]
+        summary_rows.append({
+            "Timeframe": tf,
+            "Status": ("READY" if result.get("ready") and result.get("is_nr7")
+                       else "NO NR7" if result.get("ready") else "WARMING"),
+            "Signal": result.get("signal", "WAIT"),
+            "Setup High": result.get("setup_high"),
+            "Setup Low": result.get("setup_low"),
+            "Last Close": result.get("close"),
+        })
+    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+    for item in nr7_results:
+        tf, result = item["timeframe"], item["result"]
+        with st.expander(f"{tf} NR7 details", expanded=(tf == "5m")):
+            if not result.get("ready"):
+                st.info(
+                    f"{tf}: need {result.get('required', 9)} completed candles; "
+                    f"received {result.get('bars', 0)}."
+                )
+                continue
+            a, b, c = st.columns(3)
+            a.metric("NR7 setup", "ACTIVE" if result.get("is_nr7") else "INACTIVE")
+            b.metric("Signal", result.get("signal", "WAIT"))
+            c.metric("Breakout close", f"${result.get('close', 0):,.2f}")
+            st.write(
+                f"NR7 high **${result['setup_high']:,.2f}** | "
+                f"NR7 low **${result['setup_low']:,.2f}**"
+            )
+            if result.get("signal") == "BUY" and result.get("entry") is not None:
+                st.success(f"Manual bullish NR7 breakout confirmed on {tf}")
+                st.write(
+                    f"Entry ${result['entry']:,.2f} | SL ${result['sl']:,.2f} | "
+                    f"T1 ${result['t1']:,.2f} | T2 ${result['t2']:,.2f} | "
+                    f"T3 ${result['t3']:,.2f}"
+                )
+            elif result.get("signal") == "BREAKDOWN":
+                st.warning(f"{tf}: close below NR7 low — bearish breakdown / avoid long.")
+            else:
+                st.caption(result.get("reason", "No completed NR7 breakout."))
+
+    st.info(
+        "15m = broader setup context; 5m = primary breakout; "
+        "3m = earlier confirmation; 1m = fast/scalp signal. "
+        "A BUY is an ETHUSD underlying signal, not an automatic option order."
+    )
 
 with tabs[7]:
     st.subheader("Manual approval log")
@@ -341,7 +387,10 @@ with tabs[7]:
     if eth_bars.shape[0]:
         for label,signal in [
             ("DELTA FLIP",delta_flip(eth_bars,int(delta_len),float(delta_threshold),int(ema_len),20,float(volume_mult),int(atr_len),float(sl_mult))),
-            ("NR7",nr7(eth_bars,float(nr7_buffer))),
+            ("NR7 1m",nr7_multi_timeframe(eth_bars,float(nr7_buffer),(1,))[0]["result"]),
+            ("NR7 3m",nr7_multi_timeframe(eth_bars,float(nr7_buffer),(3,))[0]["result"]),
+            ("NR7 5m",nr7_multi_timeframe(eth_bars,float(nr7_buffer),(5,))[0]["result"]),
+            ("NR7 15m",nr7_multi_timeframe(eth_bars,float(nr7_buffer),(15,))[0]["result"]),
         ]:
             if signal.get("signal") in ("BUY","BUY OPTION"):
                 pending.append({"strategy":label,"signal":signal["signal"],"entry":signal.get("entry"),"sl":signal.get("sl"),"t1":signal.get("t1"),"t2":signal.get("t2"),"t3":signal.get("t3")})
@@ -363,7 +412,8 @@ with tabs[8]:
     st.write("Public WebSocket: wss://public-socket.india.delta.exchange")
     st.write(f"WebSocket status: {feed_state['status']}")
     st.write(f"Subscribed symbols: {symbols}")
-    st.write(f"ETHUSD historical candles: {len(eth_bars)}")
+    st.write(f"ETHUSD historical candles: {len(eth_bars)} (1-minute source)")
+    st.write("NR7 timeframes: 1m, 3m, 5m, 15m (independently resampled)")
     st.write(f"ETH option contracts in selected chain: {len(chain)}")
     st.write(f"Selected expiry: {expiry_choice}")
     st.write(f"Underlying DELTA FLIP: {underlying_signal.get('signal', 'WAIT')}")
