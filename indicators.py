@@ -177,3 +177,33 @@ def backtest_ema_breakout(frame, fast=9, slow=21, atr_len=14, rr=2.0):
     return {"trades":len(rs),"win_rate":100*sum(x>0 for x in rs)/len(rs),"net_r":sum(rs),
             "profit_factor":wins/losses if losses else float("inf") if wins else 0,
             "note":"ETHUSD perpetual price-only EMA(9/21) + 15-bar breakout test; excludes fees, funding, slippage."}
+
+def nr7_multi_timeframe(frame, buffer_pct=0.05, timeframes=(1, 3, 5, 15)):
+    """Run independent NR7 calculations on completed 1m/3m/5m/15m candles."""
+    d = clean_bars(frame)
+    results = []
+    if d.empty:
+        return [{"timeframe": f"{m}m", "result": {
+            "ready": False, "signal": "WAIT", "bars": 0, "required": 9
+        }} for m in timeframes]
+
+    indexed = d.set_index("time").sort_index()
+    if indexed.index.tz is None:
+        indexed.index = indexed.index.tz_localize("Asia/Kolkata")
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+
+    for m in timeframes:
+        if m == 1:
+            candles = indexed.reset_index()
+        else:
+            candles = (
+                indexed.resample(f"{m}min", label="left", closed="left")
+                .agg({"open": "first", "high": "max", "low": "min",
+                      "close": "last", "volume": "sum"})
+                .dropna(subset=["open", "high", "low", "close"])
+                .reset_index()
+            )
+        candles = candles[candles["time"] + pd.Timedelta(minutes=m) <= now]
+        results.append({"timeframe": f"{m}m", "result": nr7(candles, buffer_pct)})
+    return results
+
