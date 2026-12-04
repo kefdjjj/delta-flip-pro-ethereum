@@ -30,6 +30,8 @@ with st.sidebar:
     sl_mult=st.number_input("Stop ATR multiplier",0.5,5.0,1.5,0.1)
     nr7_buffer=st.number_input("NR7 breakout buffer (%)",0.0,1.0,0.05,0.05)
     min_score=st.slider("Manual setup score threshold",50,100,75,5)
+    max_option_spread=st.slider("Maximum option bid/ask spread (%)",2,50,20,1)
+    option_sl_pct=st.slider("Option premium stop loss (%)",5,60,25,5)
     st.warning("Manual execution only. This dashboard never submits, edits or cancels orders.")
 
 st_autorefresh(interval=int(refresh*1000),key="eth_refresh")
@@ -138,6 +140,60 @@ for opt in (ce,pe):
     if opt:
         option_frames[opt["symbol"]]=candles_for(opt["symbol"])
 
+# Map the confirmed ETHUSD direction to the matching option side.
+# BUY on ETHUSD -> BUY CE; SELL on ETHUSD -> BUY PE.
+underlying_signal = delta_flip(
+    eth_bars, int(delta_len), float(delta_threshold), int(ema_len),
+    20, float(volume_mult), int(atr_len), float(sl_mult)
+)
+
+def build_option_buy_plan(opt, label):
+    if not opt:
+        return {"status": "WAIT", "reason": f"No usable {label} contract found for the selected expiry."}
+    bid = float(opt.get("bid") or 0)
+    ask = float(opt.get("ask") or 0)
+    ltp = float(opt.get("ltp") or 0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return {"status": "WAIT", "reason": f"{label} quote is incomplete (valid bid and ask are required)."}
+    mid = (bid + ask) / 2
+    spread_pct = ((ask - bid) / mid * 100) if mid > 0 else 999
+    if spread_pct > float(max_option_spread):
+        return {"status": "WAIT", "reason": f"{label} spread {spread_pct:.1f}% exceeds your {max_option_spread}% limit."}
+    entry = ask  # Conservative manual-buy reference: displayed ask, not last trade.
+    risk = entry * float(option_sl_pct) / 100
+    if risk <= 0:
+        return {"status": "WAIT", "reason": f"{label} premium is not valid."}
+    return {
+        "status": "READY",
+        "contract": opt["symbol"],
+        "side": label,
+        "strike": float(opt["strike"]),
+        "ltp": ltp,
+        "bid": bid,
+        "ask": ask,
+        "spread_pct": spread_pct,
+        "entry": entry,
+        "sl": max(0.0, entry - risk),
+        "t1": entry + risk,
+        "t2": entry + 2 * risk,
+        "t3": entry + 3 * risk,
+        "reason": "Underlying direction confirmed; selected option has a valid quote within the spread limit."
+    }
+
+option_recommendation = None
+if underlying_signal.get("ready") and underlying_signal.get("signal") == "BUY":
+    option_recommendation = build_option_buy_plan(ce, "CE")
+    option_recommendation["recommendation"] = "BUY CE"
+elif underlying_signal.get("ready") and underlying_signal.get("signal") == "SELL":
+    option_recommendation = build_option_buy_plan(pe, "PE")
+    option_recommendation["recommendation"] = "BUY PE"
+else:
+    option_recommendation = {
+        "status": "WAIT",
+        "recommendation": "WAIT",
+        "reason": underlying_signal.get("reason", "Waiting for a confirmed ETHUSD direction.")
+    }
+
 # Metrics
 last_price=float(feed_state["tickers"].get("ETHUSD",{}).get("c") or ticker.get("close") or ticker.get("spot_price") or (eth_bars.close.iloc[-1] if not eth_bars.empty else 0))
 mark_price=float(ticker.get("mark_price") or 0)
@@ -170,6 +226,29 @@ with tabs[0]:
                 st.metric(opt["symbol"],f"${opt['ltp']:,.4f}",f"OI {opt['oi']:,.0f}")
                 st.write(f"Strike ${opt['strike']:,.0f} | Bid ${opt['bid']:,.4f} | Ask ${opt['ask']:,.4f}")
             else: st.info("No liquid ATM contract found.")
+
+    st.markdown("### OPTION BUY SIGNAL — CE / PE")
+    if option_recommendation and option_recommendation.get("status") == "READY":
+        rec = option_recommendation
+        st.success(f"MANUAL {rec['recommendation']} — {rec['contract']}")
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Option LTP", f"${rec['ltp']:,.4f}")
+        q2.metric("Buy reference (Ask)", f"${rec['entry']:,.4f}")
+        q3.metric("Bid / Ask spread", f"{rec['spread_pct']:.2f}%")
+        q4.metric("Strike", f"${rec['strike']:,.2f}")
+        st.write(
+            f"**Contract:** {rec['contract']}  |  **Entry:** ${rec['entry']:,.4f}  |  "
+            f"**SL:** ${rec['sl']:,.4f}  |  **T1:** ${rec['t1']:,.4f}  |  "
+            f"**T2:** ${rec['t2']:,.4f}  |  **T3:** ${rec['t3']:,.4f}"
+        )
+        st.caption(rec["reason"])
+    else:
+        st.info(f"{option_recommendation.get('recommendation', 'WAIT')}: {option_recommendation.get('reason', 'No confirmed option setup.')}")
+    st.caption(
+        "Option recommendation is derived from the ETHUSD perpetual DELTA FLIP direction. "
+        "Premium SL/targets use the configured percentage-risk model, not an option-premium ATR. "
+        "Check liquidity and quotes before manually approving a trade."
+    )
 
 with tabs[1]:
     st.subheader("ETH options chain — Delta Exchange")
@@ -287,6 +366,9 @@ with tabs[8]:
     st.write(f"ETHUSD historical candles: {len(eth_bars)}")
     st.write(f"ETH option contracts in selected chain: {len(chain)}")
     st.write(f"Selected expiry: {expiry_choice}")
+    st.write(f"Underlying DELTA FLIP: {underlying_signal.get('signal', 'WAIT')}")
+    st.write(f"Option recommendation: {option_recommendation.get('recommendation', 'WAIT')}")
+    st.write(f"Maximum option spread: {max_option_spread}%")
     if feed_state["last_error"]: st.error(feed_state["last_error"])
     if api_error: st.error(api_error)
     if chain_error: st.error(chain_error)
