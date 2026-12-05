@@ -108,7 +108,42 @@ def tsq_ha(frame, trend_len=50, stats_len=20, stress_sigma=2.0, channel_len=50,
             "buyer_exhaustion":bool(z.iloc[-1]>stress_sigma and d.close.iloc[-1]>ema.iloc[-1]),
             "ha_bullish":bool(bull.iloc[-1]),"ha_bearish":bool(bear.iloc[-1]),
             "trend":"BULLISH" if d.close.iloc[-1]>ema.iloc[-1] else "BEARISH",
-            "pearson_r":corr,"close":float(d.close.iloc[-1])}
+            "pearson_r":corr,"close":float(d.close.iloc[-1]),"time":str(d.time.iloc[-1])}
+
+
+def tsq_multi_timeframe(frame, timeframes=(1,5,15), trend_len=50,
+                        stats_len=20, stress_sigma=2.0, channel_len=50,
+                        ema_len=50, atr_len=14):
+    """Calculate TSQ separately on completed 1m-source candles resampled to each timeframe."""
+    d=clean_bars(frame)
+    results=[]
+    for minutes in timeframes:
+        label=f"{minutes}m"
+        if d.empty:
+            results.append({"timeframe":label,"status":"WAIT","ready":False,"bars":0,
+                            "reason":"Waiting for ETHUSD candle history."})
+            continue
+        work=d.copy()
+        if minutes>1:
+            work=work.set_index("time").resample(
+                f"{minutes}min",label="left",closed="left"
+            ).agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
+        times=pd.to_datetime(work["time"],errors="coerce")
+        if times.dt.tz is None:
+            times=times.dt.tz_localize("Asia/Kolkata")
+        now=pd.Timestamp.now(tz="Asia/Kolkata")
+        work=work.loc[times+pd.Timedelta(minutes=minutes)<=now].reset_index(drop=True)
+        result=tsq_ha(work,trend_len=trend_len,stats_len=stats_len,
+                      stress_sigma=stress_sigma,channel_len=channel_len,
+                      ema_len=ema_len,atr_len=atr_len)
+        result.update({"timeframe":label,"bars":len(work)})
+        if result.get("ready"):
+            result["status"]="READY"
+        else:
+            result["status"]="WARMING"
+            result["reason"]=f"Need about {max(ema_len,channel_len,stats_len,atr_len)+2} completed {label} candles; currently have {len(work)}."
+        results.append(result)
+    return results
 
 
 def multi_timeframe(frame):
@@ -177,33 +212,3 @@ def backtest_ema_breakout(frame, fast=9, slow=21, atr_len=14, rr=2.0):
     return {"trades":len(rs),"win_rate":100*sum(x>0 for x in rs)/len(rs),"net_r":sum(rs),
             "profit_factor":wins/losses if losses else float("inf") if wins else 0,
             "note":"ETHUSD perpetual price-only EMA(9/21) + 15-bar breakout test; excludes fees, funding, slippage."}
-
-def nr7_multi_timeframe(frame, buffer_pct=0.05, timeframes=(1, 3, 5, 15)):
-    """Run independent NR7 calculations on completed 1m/3m/5m/15m candles."""
-    d = clean_bars(frame)
-    results = []
-    if d.empty:
-        return [{"timeframe": f"{m}m", "result": {
-            "ready": False, "signal": "WAIT", "bars": 0, "required": 9
-        }} for m in timeframes]
-
-    indexed = d.set_index("time").sort_index()
-    if indexed.index.tz is None:
-        indexed.index = indexed.index.tz_localize("Asia/Kolkata")
-    now = pd.Timestamp.now(tz="Asia/Kolkata")
-
-    for m in timeframes:
-        if m == 1:
-            candles = indexed.reset_index()
-        else:
-            candles = (
-                indexed.resample(f"{m}min", label="left", closed="left")
-                .agg({"open": "first", "high": "max", "low": "min",
-                      "close": "last", "volume": "sum"})
-                .dropna(subset=["open", "high", "low", "close"])
-                .reset_index()
-            )
-        candles = candles[candles["time"] + pd.Timedelta(minutes=m) <= now]
-        results.append({"timeframe": f"{m}m", "result": nr7(candles, buffer_pct)})
-    return results
-
